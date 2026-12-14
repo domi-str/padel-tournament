@@ -1375,7 +1375,7 @@ var generateMexicanoRound = function generateMexicanoRound(players, courts, rest
 // Fairness relative to presence: whoever (re)joins gets a game offset, so they rotate WITH everybody
 // instead of being matched among themselves. Real weight on wait time, all team splits evaluated
 // (also with level strategies), penalty for repeating the exact same group of four, capped candidate pool.
-var CL_PAIRING_PARAMS = { CATCHUP: 1, WAIT_W: 3, WAIT_CAP: 30, POOL_CAP: 14, QUAD_W: 60 };
+var CL_PAIRING_PARAMS = { CATCHUP: 1, WAIT_W: 3, WAIT_CAP: 30, POOL_CAP: 14, QUAD_W: 60, LEVEL_W: 40, SPREAD_W: 50, LVL_PARTNER_W: 100, LVL_PARTNER_POW: 2 };
 
 // Call when a player is switched to "present" (arrival / back from break) or added mid-tournament.
 var computeGameOffset = function computeGameOffset(tournament, playerId) {
@@ -1459,8 +1459,11 @@ var suggestChampionsLeagueMatch = function suggestChampionsLeagueMatch(tournamen
           var c = opps[key(sp.a[x], sp.b[y])] || 0; oc += c; if (!c) newO++;
         }
         var levelPen = (strategy === 'balanced_teams' || strategy === 'similar_opponents')
-          ? 25 * Math.abs(lvl(sp.a[0]) + lvl(sp.a[1]) - lvl(sp.b[0]) - lvl(sp.b[1])) : 0;
-        var s = pc * 50 - newP * 30 + oc * 15 - newO * 8 + levelPen;
+          ? P.LEVEL_W * Math.abs(lvl(sp.a[0]) + lvl(sp.a[1]) - lvl(sp.b[0]) - lvl(sp.b[1])) : 0;
+        // with a level strategy, repeated partners are penalised progressively (2nd repeat much worse than 1st)
+        var partnerPen = strategy === 'none' ? pc * 50
+          : P.LVL_PARTNER_W * (Math.pow(pA, P.LVL_PARTNER_POW) + Math.pow(pB, P.LVL_PARTNER_POW));
+        var s = partnerPen - newP * 30 + oc * 15 - newO * 8 + levelPen;
         if (!best || s < best.s) best = { a: sp.a, b: sp.b, s: s, pc: pc, oc: oc };
       }
       var fair = 0, wait = 0;
@@ -1469,7 +1472,7 @@ var suggestChampionsLeagueMatch = function suggestChampionsLeagueMatch(tournamen
         wait += Math.min(stats[four[f]].waitMin, P.WAIT_CAP) * P.WAIT_W;
       }
       var levels = four.map(lvl);
-      var spreadPen = strategy === 'similar_opponents' ? 20 * (Math.max.apply(null, levels) - Math.min.apply(null, levels)) : 0;
+      var spreadPen = strategy === 'similar_opponents' ? P.SPREAD_W * (Math.max.apply(null, levels) - Math.min.apply(null, levels)) : 0;
       var quadCount = quads[four.slice().sort().join(',')] || 0;
       var score = fair - wait + best.s + spreadPen + quadCount * P.QUAD_W + Math.random() * 30;
       scored.push({ four: four, split: best, score: score, fair: fair, quadCount: quadCount });
@@ -1532,6 +1535,50 @@ var validateScore = function validateScore(matchFormat, scoreA, scoreB, tiebreak
     valid: false,
     message: 'Bitte gültige Zahlen eingeben'
   };
+  if (matchFormat === 'set_to_3') {
+    if (a === b && a < 2) return {
+      valid: false,
+      message: 'Bei diesem Stand muss weitergespielt werden'
+    };
+    if (a === 2 && b === 2) {
+      var t3A = parseInt(tiebreakA),
+        t3B = parseInt(tiebreakB);
+      if (isNaN(t3A) || isNaN(t3B)) return {
+        valid: false,
+        message: 'Bei 2:2 Tiebreak-Punkte eingeben'
+      };
+      if (t3A === t3B) return {
+        valid: false,
+        message: 'Tiebreak kann nicht unentschieden enden'
+      };
+      if (Math.max(t3A, t3B) < 7) return {
+        valid: false,
+        message: 'Tiebreak geht mindestens bis 7'
+      };
+      if (Math.abs(t3A - t3B) < 2) return {
+        valid: false,
+        message: 'Tiebreak: 2 Punkte Vorsprung nötig'
+      };
+      return {
+        valid: true
+      };
+    }
+    if (a > 3 || b > 3) return {
+      valid: false,
+      message: 'Max. 3 Games im Satz bis 3'
+    };
+    if (a < 3 && b < 3) return {
+      valid: false,
+      message: 'Satz noch nicht zu Ende (bis 3 Games)'
+    };
+    if (a === 3 && b === 3) return {
+      valid: false,
+      message: '3:3 nicht möglich – bei 2:2 gibt es Tiebreak'
+    };
+    return {
+      valid: true
+    };
+  }
   if (matchFormat === 'set_to_4') {
     if (a === b && a < 3) return {
       valid: false,
@@ -1659,8 +1706,16 @@ var validateScore = function validateScore(matchFormat, scoreA, scoreB, tiebreak
     valid: true
   };
 };
+var clCountAll = function clCountAll(t) {
+  return !!t && t.countingMode === 'all';
+};
+var clCountingLabel = function clCountingLabel(t) {
+  return clCountAll(t) ? 'Alle Spiele z\xE4hlen' : 'Beste ' + (t.minGames || 1) + ' z\xE4hlen';
+};
 var formatLabel = function formatLabel(matchFormat) {
   switch (matchFormat) {
+    case 'set_to_3':
+      return 'Ein Satz bis 3';
     case 'set_to_4':
       return 'Ein Satz bis 4';
     case 'set_to_6':
@@ -1869,12 +1924,13 @@ var computeChampionsLeagueStandings = function computeChampionsLeagueStandings(t
     });
   });
   var minGames = tournament.minGames || 1;
+  var countAll = clCountAll(tournament);
   Object.values(stats).forEach(function (s) {
-    // Player must have played at least minGames to qualify; then the best minGames results are counted
+    // countingMode 'all': every game counts, nobody greyed out. Otherwise: Player must have played at least minGames to qualify; then the best minGames results are counted
     var sorted = _toConsumableArray(s.allMatchPoints).sort(function (a, b) {
       return b - a;
     });
-    if (s.played < minGames) {
+    if (!countAll && s.played < minGames) {
       s.qualified = false;
       s.matchPoints = sorted.reduce(function (sum, mp) {
         return sum + mp;
@@ -1882,7 +1938,7 @@ var computeChampionsLeagueStandings = function computeChampionsLeagueStandings(t
       s.countedGames = s.played;
     } else {
       s.qualified = true;
-      var topN = sorted.slice(0, minGames);
+      var topN = countAll ? sorted : sorted.slice(0, minGames);
       s.matchPoints = topN.reduce(function (sum, mp) {
         return sum + mp;
       }, 0);
@@ -2704,6 +2760,9 @@ function SetupPhase(_ref8) {
     _useState64 = _slicedToArray(_useState63, 2),
     clMinGames = _useState64[0],
     setClMinGames = _useState64[1];
+  var _clCountingState = useState('best_n'),
+    clCountingMode = _clCountingState[0],
+    setClCountingMode = _clCountingState[1];
   var _useState65 = useState('set_to_4'),
     _useState66 = _slicedToArray(_useState65, 2),
     clMatchFormat = _useState66[0],
@@ -2822,6 +2881,7 @@ function SetupPhase(_ref8) {
         matchTimeMinutes: clMatchFormat === 'time' ? clMatchTimeMinutes : null,
         durationMinutes: clDurationHours * 60,
         minGames: clMinGames,
+        countingMode: clCountingMode,
         startedAt: scheduledStart,
         timerPausedAt: null,
         timerPausedMs: 0,
@@ -3350,14 +3410,47 @@ function SetupPhase(_ref8) {
     style: {
       color: 'var(--text-dim)'
     }
-  }, "\uD83D\uDCA1 Bis dahin l\xE4uft der Timer nicht, aber Matches k\xF6nnen bereits generiert und Ergebnisse eingetragen werden."))), /*#__PURE__*/React.createElement(NumberStepper, {
-    label: "Mindest-Spiele f\xFCr Wertung",
+  }, "\uD83D\uDCA1 Bis dahin l\xE4uft der Timer nicht, aber Matches k\xF6nnen bereits generiert und Ergebnisse eingetragen werden."))), /*#__PURE__*/React.createElement("div", {
+    className: "space-y-3"
+  }, /*#__PURE__*/React.createElement("label", {
+    className: "text-sm uppercase tracking-wider flex items-center gap-1",
+    style: {
+      color: 'var(--text-dim)'
+    }
+  }, /*#__PURE__*/React.createElement(Trophy, {
+    size: 12,
+    color: "var(--accent)"
+  }), " Wertung"), /*#__PURE__*/React.createElement("div", {
+    className: "grid grid-cols-2 gap-2"
+  }, /*#__PURE__*/React.createElement(ModeCard, {
+    active: clCountingMode === 'best_n',
+    onClick: function onClick() {
+      return setClCountingMode('best_n');
+    },
+    title: "Beste Ergebnisse",
+    desc: "Nur die besten X Spiele z\xE4hlen",
+    small: true
+  }), /*#__PURE__*/React.createElement(ModeCard, {
+    active: clCountingMode === 'all',
+    onClick: function onClick() {
+      return setClCountingMode('all');
+    },
+    title: "Alle Spiele",
+    desc: "Jedes Spiel z\xE4hlt",
+    small: true
+  }))), clCountingMode === 'best_n' ? /*#__PURE__*/React.createElement(NumberStepper, {
+    label: "Gewertete Spiele (beste X)",
     value: clMinGames,
     onChange: setClMinGames,
     min: 1,
     max: 30,
-    hint: "Spieler mit weniger Spielen erscheinen ausgegraut"
-  }), /*#__PURE__*/React.createElement("div", {
+    hint: "Wer mehr spielt, dem z\xE4hlen die besten X. Wer weniger hat, erscheint ausgegraut"
+  }) : /*#__PURE__*/React.createElement("p", {
+    className: "text-xs",
+    style: {
+      color: 'var(--text-dim)'
+    }
+  }, "Alle Ergebnisse werden addiert. Wer mehr spielt, kann mehr Punkte sammeln \u2013 sinnvoll, wenn alle etwa gleich lange da sind."), /*#__PURE__*/React.createElement("div", {
     className: "space-y-3"
   }, /*#__PURE__*/React.createElement("label", {
     className: "text-sm uppercase tracking-wider flex items-center gap-1",
@@ -3370,6 +3463,14 @@ function SetupPhase(_ref8) {
   }), " Spielformat"), /*#__PURE__*/React.createElement("div", {
     className: "grid grid-cols-1 gap-2"
   }, /*#__PURE__*/React.createElement(ModeCard, {
+    active: clMatchFormat === 'set_to_3',
+    onClick: function onClick() {
+      return setClMatchFormat('set_to_3');
+    },
+    title: "Ein Satz bis 3",
+    desc: "Erster bei 3 Games. Bei 2:2 \u2192 Tiebreak (bis 7, mit 2 Vorsprung)",
+    small: true
+  }), /*#__PURE__*/React.createElement(ModeCard, {
     active: clMatchFormat === 'set_to_4',
     onClick: function onClick() {
       return setClMatchFormat('set_to_4');
@@ -3737,6 +3838,9 @@ function ChampionsLeaguePhase(_ref10) {
     _useState80 = _slicedToArray(_useState79, 2),
     showCourtMgmt = _useState80[0],
     setShowCourtMgmt = _useState80[1];
+  var _clSettingsState = useState(false),
+    showClSettings = _clSettingsState[0],
+    setShowClSettings = _clSettingsState[1];
   var _useState81 = useState(null),
     _useState82 = _slicedToArray(_useState81, 2),
     pendingMatch = _useState82[0],
@@ -4066,7 +4170,7 @@ function ChampionsLeaguePhase(_ref10) {
       marginRight: '4px',
       verticalAlign: 'middle'
     }
-  }), "Champions League \xB7 ", formatLabel(tournament.matchFormat)), /*#__PURE__*/React.createElement("div", {
+  }), "Champions League \xB7 ", formatLabel(tournament.matchFormat), tournament.levelStrategy && tournament.levelStrategy !== 'none' ? " \xB7 " + (CL_STRATEGY_LABELS[tournament.levelStrategy] || '') : ''), /*#__PURE__*/React.createElement("div", {
     className: "flex items-center gap-2 mt-1"
   }, /*#__PURE__*/React.createElement("h2", {
     className: "display-font text-2xl sm:text-3xl leading-none",
@@ -4104,9 +4208,17 @@ function ChampionsLeaguePhase(_ref10) {
     style: {
       color: 'var(--text-dim)'
     }
-  }, presentPlayers.length, " anwesend \xB7 ", awayPlayers.length, " abwesend \xB7 Best-of ", tournament.minGames)), /*#__PURE__*/React.createElement("div", {
+  }, presentPlayers.length, " anwesend \xB7 ", awayPlayers.length, " abwesend \xB7 ", clCountingLabel(tournament))), /*#__PURE__*/React.createElement("div", {
     className: "flex items-center gap-1 flex-shrink-0"
   }, /*#__PURE__*/React.createElement("button", {
+    onClick: function onClick() {
+      return setShowClSettings(true);
+    },
+    className: "btn-ghost p-2 rounded-lg",
+    title: "Spielregeln: Paarung, Format & Wertung"
+  }, /*#__PURE__*/React.createElement(Shuffle, {
+    size: 14
+  })), /*#__PURE__*/React.createElement("button", {
     onClick: function onClick() {
       return setShowCourtMgmt(true);
     },
@@ -4264,6 +4376,12 @@ function ChampionsLeaguePhase(_ref10) {
     onClose: function onClose() {
       return setShowCourtMgmt(false);
     }
+  }), showClSettings && /*#__PURE__*/React.createElement(CLSettingsModal, {
+    tournament: tournament,
+    setTournament: setTournament,
+    onClose: function onClose() {
+      return setShowClSettings(false);
+    }
   }), bulkFillPending && /*#__PURE__*/React.createElement(BulkFillModal, {
     bulkFillPending: bulkFillPending,
     tournament: tournament,
@@ -4327,7 +4445,7 @@ function CLCourtCard(_ref11) {
   var matchFormat = tournament.matchFormat || 'free';
 
   // Show tiebreak input? Depends on format + current score
-  var showTiebreakInput = matchFormat === 'set_to_4' && scoreA === '3' && scoreB === '3' || matchFormat === 'set_to_6' && scoreA === '6' && scoreB === '6';
+  var showTiebreakInput = matchFormat === 'set_to_3' && scoreA === '2' && scoreB === '2' || matchFormat === 'set_to_4' && scoreA === '3' && scoreB === '3' || matchFormat === 'set_to_6' && scoreA === '6' && scoreB === '6';
   var handleSave = function handleSave() {
     var validation = validateScore(matchFormat, scoreA, scoreB, tiebreakA, tiebreakB);
     if (!validation.valid) {
@@ -4366,8 +4484,8 @@ function CLCourtCard(_ref11) {
   var elapsed = (_court$match = court.match) !== null && _court$match !== void 0 && _court$match.startedAt ? formatDurationShort(now - court.match.startedAt) : '';
 
   // For set_to_X formats, we can offer +/- game buttons for easier input
-  var useGameStyleInput = matchFormat === 'set_to_4' || matchFormat === 'set_to_6';
-  var maxGame = matchFormat === 'set_to_4' ? 4 : matchFormat === 'set_to_6' ? 7 : 999;
+  var useGameStyleInput = matchFormat === 'set_to_3' || matchFormat === 'set_to_4' || matchFormat === 'set_to_6';
+  var maxGame = matchFormat === 'set_to_3' ? 3 : matchFormat === 'set_to_4' ? 4 : matchFormat === 'set_to_6' ? 7 : 999;
   return /*#__PURE__*/React.createElement("div", {
     className: "card overflow-hidden",
     style: {
@@ -5450,7 +5568,7 @@ function CLStandings(_ref15) {
     style: {
       color: 'var(--text-dim)'
     }
-  }, "Best-of ", tournament.minGames, " \xB7 Tippen f\xFCr Details")), /*#__PURE__*/React.createElement("div", {
+  }, clCountingLabel(tournament), " \xB7 Tippen f\xFCr Details")), /*#__PURE__*/React.createElement("div", {
     style: {
       overflowX: 'auto'
     }
@@ -5527,7 +5645,7 @@ function CLStandings(_ref15) {
       style: {
         color: 'var(--text-dim)'
       }
-    }, row.qualified && row.played > tournament.minGames ? /*#__PURE__*/React.createElement("span", null, tournament.minGames, /*#__PURE__*/React.createElement("span", {
+    }, !clCountAll(tournament) && row.qualified && row.played > tournament.minGames ? /*#__PURE__*/React.createElement("span", null, tournament.minGames, /*#__PURE__*/React.createElement("span", {
       style: {
         opacity: 0.5
       }
@@ -5563,7 +5681,7 @@ function CLStandings(_ref15) {
       background: 'var(--bg-elevated)',
       borderTop: '1px solid var(--border)'
     }
-  }, "Best-of ", tournament.minGames, ": Wer mehr Spiele hat, dessen beste ", tournament.minGames, " Ergebnisse werden gewertet. Wer weniger hat, ist ausgegraut. Bei Gleichstand: direkter Vergleich \u2192 Punktedifferenz \u2192 erzielte Punkte."), detailPlayer && /*#__PURE__*/React.createElement(PlayerDetailModal, {
+  }, clCountAll(tournament) ? "Alle Spiele z\xE4hlen: Die Match-Punkte aller Spiele werden addiert. Bei Gleichstand: direkter Vergleich \u2192 Punktedifferenz \u2192 erzielte Punkte." : "Beste " + tournament.minGames + ": Wer mehr Spiele hat, dessen beste " + tournament.minGames + " Ergebnisse werden gewertet. Wer weniger hat, ist ausgegraut. Bei Gleichstand: direkter Vergleich \u2192 Punktedifferenz \u2192 erzielte Punkte."), detailPlayer && /*#__PURE__*/React.createElement(PlayerDetailModal, {
     player: detailPlayer,
     tournament: tournament,
     onClose: function onClose() {
@@ -5581,7 +5699,7 @@ function PlayerDetailModal(_ref16) {
       return p.id === pid;
     })) === null || _tournament$players$f2 === void 0 ? void 0 : _tournament$players$f2.name) || '?';
   };
-  var minGames = tournament.minGames || 1;
+  var minGames = clCountAll(tournament) ? player.matches.length : tournament.minGames || 1;
   var sortedMPs = _toConsumableArray(player.allMatchPoints).sort(function (a, b) {
     return b - a;
   });
@@ -5712,7 +5830,7 @@ function PlayerDetailModal(_ref16) {
     style: {
       color: 'var(--text-dim)'
     }
-  }, "Alle Spiele ", player.qualified && "(".concat(minGames, " von ").concat(player.matches.length, " gewertet, gelb markiert)")), /*#__PURE__*/React.createElement("div", {
+  }, "Alle Spiele ", player.qualified && !clCountAll(tournament) && "(".concat(minGames, " von ").concat(player.matches.length, " gewertet, gelb markiert)")), /*#__PURE__*/React.createElement("div", {
     className: "space-y-1.5",
     style: {
       maxHeight: '40vh',
@@ -5997,6 +6115,92 @@ function RoomCodeBanner(_ref18) {
 }
 
 // ============= COURT MANAGEMENT MODAL =============
+// ============= CL SPIELREGELN (Paarung & Format während des Turniers ändern) =============
+var CL_STRATEGY_LABELS = { none: 'Ohne Level', balanced_teams: 'Stark + Schwach', similar_opponents: 'Gleichstarke Gegner' };
+function CLSettingsModal(props) {
+  var tournament = props.tournament, setTournament = props.setTournament, onClose = props.onClose;
+  var strategy = tournament.levelStrategy || 'none';
+  var format = tournament.matchFormat || 'set_to_4';
+  var setField = function (patch) {
+    setTournament(function (prev) { return Object.assign({}, prev, patch); });
+  };
+  var setFormat = function (f) {
+    var patch = { matchFormat: f };
+    if (f === 'time' && !tournament.matchTimeMinutes) patch.matchTimeMinutes = 15;
+    setField(patch);
+  };
+  var levels = (tournament.players || []).filter(function (p) { return p.active !== false; }).map(function (p) { return getLevel(p); });
+  var allSameLevel = levels.length > 0 && levels.every(function (l) { return l === levels[0]; });
+  var runningCount = (tournament.courts || []).filter(function (c) { return c.status === 'running'; }).length;
+  var sectionLabel = function (icon, text) {
+    return React.createElement("label", {
+      className: "text-sm uppercase tracking-wider flex items-center gap-1",
+      style: { color: 'var(--text-dim)' }
+    }, React.createElement(icon, { size: 12, color: "var(--accent)" }), " ", text);
+  };
+  var card = function (active, onClick, title, desc) {
+    return React.createElement(ModeCard, { active: active, onClick: onClick, title: title, desc: desc, small: true });
+  };
+  return React.createElement("div", {
+    style: { position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.8)', zIndex: 100, display: 'flex', alignItems: 'flex-start', justifyContent: 'center', overflowY: 'auto', padding: '20px' }
+  }, React.createElement("div", {
+    className: "card slide-in", "data-testid": "cl-settings", style: { maxWidth: '500px', width: '100%', marginBottom: '20px' }
+  }, React.createElement("div", {
+    className: "px-5 py-4 flex items-center justify-between",
+    style: { borderBottom: '1px solid var(--border)', background: 'var(--bg-elevated)', borderRadius: '12px 12px 0 0' }
+  }, React.createElement("div", { className: "flex items-center gap-3" },
+    React.createElement(Shuffle, { size: 18, color: "var(--accent)" }),
+    React.createElement("h3", { className: "display-font text-xl" }, "SPIELREGELN")),
+    React.createElement("button", { onClick: onClose, className: "btn-ghost p-2 rounded-lg" }, React.createElement(X, { size: 16 }))),
+  React.createElement("div", { className: "p-5 space-y-4" },
+    React.createElement("p", { className: "text-xs", style: { color: 'var(--text-dim)' } },
+      "\xC4nderungen gelten sofort f\xFCr alle neuen Vorschl\xE4ge und Ergebnis-Eingaben. Bereits gespielte Ergebnisse bleiben unver\xE4ndert."),
+    React.createElement("div", { className: "space-y-3" },
+      sectionLabel(Star, "Paarung nach Level"),
+      React.createElement("div", { className: "grid grid-cols-1 gap-2" },
+        card(strategy === 'none', function () { setField({ levelStrategy: 'none' }); }, "Ohne Level", "Nur Rotation & Fairness, Level wird ignoriert"),
+        card(strategy === 'balanced_teams', function () { setField({ levelStrategy: 'balanced_teams' }); }, "Stark + Schwach", "Starke und schw\xE4chere Spieler bilden ein Team – beide Teams etwa gleich stark"),
+        card(strategy === 'similar_opponents', function () { setField({ levelStrategy: 'similar_opponents' }); }, "Gleichstarke Gegner", "\xC4hnliche Levels spielen miteinander und gegeneinander")),
+      allSameLevel && strategy !== 'none' && React.createElement("p", {
+        className: "text-xs", "data-testid": "same-level-hint", style: { color: 'var(--warning)' }
+      }, "⚠ Alle Spieler haben dasselbe Level – die Einstellung wirkt erst, wenn Du unter „Spieler verwalten“ unterschiedliche Level vergibst.")),
+    React.createElement("div", { className: "space-y-3" },
+      sectionLabel(Target, "Spielformat"),
+      React.createElement("div", { className: "grid grid-cols-1 gap-2" },
+        card(format === 'set_to_3', function () { setFormat('set_to_3'); }, "Ein Satz bis 3", "Erster bei 3 Games. Bei 2:2 → Tiebreak (bis 7, mit 2 Vorsprung)"),
+        card(format === 'set_to_4', function () { setFormat('set_to_4'); }, "Ein Satz bis 4", "Erster bei 4 Games. Bei 3:3 → Tiebreak (bis 7, mit 2 Vorsprung)"),
+        card(format === 'set_to_6', function () { setFormat('set_to_6'); }, "Ein Satz bis 6", "Erster bei 6 Games. Bei 6:6 → Tiebreak (bis 7, mit 2 Vorsprung)"),
+        card(format === 'match_tiebreak', function () { setFormat('match_tiebreak'); }, "Match-Tiebreak", "Bis 10 Punkte mit 2 Vorsprung"),
+        card(format === 'time', function () { setFormat('time'); }, "Auf Zeit", "Feste Spielzeit, Punkte-Differenz entscheidet"),
+        card(format === 'free', function () { setFormat('free'); }, "Freie Punkte", "Beliebige Punkte, keine Regel-Pr\xFCfung")),
+      format === 'time' && React.createElement(NumberStepper, {
+        label: "Spielzeit pro Match", value: tournament.matchTimeMinutes || 15,
+        onChange: function (v) { setField({ matchTimeMinutes: v }); }, min: 1, max: 60, suffix: "Minuten"
+      }),
+      runningCount > 0 && React.createElement("p", { className: "text-xs", style: { color: 'var(--text-dim)' } },
+        "💡 ", runingText(runningCount))),
+    React.createElement("div", { className: "space-y-3" },
+      sectionLabel(Trophy, "Wertung"),
+      React.createElement("div", { className: "grid grid-cols-2 gap-2" },
+        card(!clCountAll(tournament), function () { setField({ countingMode: 'best_n' }); }, "Beste Ergebnisse", "Nur die besten X Spiele z\xE4hlen"),
+        card(clCountAll(tournament), function () { setField({ countingMode: 'all' }); }, "Alle Spiele", "Jedes Spiel z\xE4hlt")),
+      !clCountAll(tournament) && React.createElement(NumberStepper, {
+        label: "Gewertete Spiele (beste X)", value: tournament.minGames || 1,
+        onChange: function (v) { setField({ minGames: v }); }, min: 1, max: 30,
+        hint: "Wer weniger Spiele hat, erscheint ausgegraut"
+      }),
+      React.createElement("p", { className: "text-xs", style: { color: 'var(--text-dim)' } },
+        "Die Tabelle rechnet sofort neu \u2013 auch r\xFCckwirkend f\xFCr alle bisherigen Spiele.")),
+    React.createElement("button", {
+      onClick: onClose, className: "btn-primary w-full py-3 rounded-lg flex items-center justify-center gap-2 text-sm"
+    }, React.createElement(Check, { size: 14 }), " Fertig"))));
+}
+function runingText(n) {
+  return n === 1
+    ? 'Das laufende Match wird bereits im neuen Format eingetragen.'
+    : 'Die ' + n + ' laufenden Matches werden bereits im neuen Format eingetragen.';
+}
+
 function CourtManagementModal(_ref19) {
   var tournament = _ref19.tournament,
     setTournament = _ref19.setTournament,
@@ -7264,7 +7468,7 @@ var exportTournamentText = function exportTournamentText(tournament) {
   var modeLabel = isCL ? 'Champions League' : tournament.mode === 'fixed' ? tournament.subMode === 'group_ko' ? 'Feste Teams (Gruppe+KO)' : 'Feste Teams (Round-Robin)' : "Americano ".concat(tournament.subMode === 'mexicano' ? '(Mexicano)' : '(Random)');
   lines.push("Modus: ".concat(modeLabel));
   if (isCL && tournament.matchFormat) lines.push("Spielformat: ".concat(formatLabel(tournament.matchFormat)));
-  if (isCL) lines.push("Best-of ".concat(tournament.minGames));
+  if (isCL) lines.push("Wertung: ".concat(clCountingLabel(tournament)));
   lines.push("Teilnehmer: ".concat(tournament.players.filter(function (p) {
     return p.active !== false;
   }).length));
