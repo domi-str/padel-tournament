@@ -1371,268 +1371,144 @@ var generateMexicanoRound = function generateMexicanoRound(players, courts, rest
 // ============= CHAMPIONS LEAGUE PAIRING =============
 // Suggests 4 players for the next match on a given court
 // Considers: matches played (asc), time since last match (desc), team diversity, level
+// ============= CL PAIRING v2 (Dez 2026) =============
+// Fairness relative to presence: whoever (re)joins gets a game offset, so they rotate WITH everybody
+// instead of being matched among themselves. Real weight on wait time, all team splits evaluated
+// (also with level strategies), penalty for repeating the exact same group of four, capped candidate pool.
+var CL_PAIRING_PARAMS = { CATCHUP: 1, WAIT_W: 3, WAIT_CAP: 30, POOL_CAP: 14, QUAD_W: 60 };
+
+// Call when a player is switched to "present" (arrival / back from break) or added mid-tournament.
+var computeGameOffset = function computeGameOffset(tournament, playerId) {
+  var P = CL_PAIRING_PARAMS;
+  var played = {};
+  (tournament.players || []).forEach(function (p) { played[p.id] = 0; });
+  (tournament.matches || []).forEach(function (m) {
+    if (!m.finishedAt) return;
+    (m.teamA || []).concat(m.teamB || []).forEach(function (id) { if (id in played) played[id]++; });
+  });
+  var others = (tournament.players || []).filter(function (p) {
+    return p.id !== playerId && p.present === true && p.active !== false;
+  });
+  if (!others.length) return 0;
+  var minOthers = Math.min.apply(null, others.map(function (p) { return (played[p.id] || 0) + (p.gameOffset || 0); }));
+  var me = (tournament.players || []).find(function (p) { return p.id === playerId; });
+  var current = (me && me.gameOffset) || 0;
+  var gap = minOthers - ((played[playerId] || 0) + current);
+  if (gap <= 0) return current;
+  return current + P.CATCHUP * gap;
+};
+
 var suggestChampionsLeagueMatch = function suggestChampionsLeagueMatch(tournament, occupiedPlayerIds) {
   var rerollSeed = arguments.length > 2 && arguments[2] !== undefined ? arguments[2] : 0;
-  // Only present, active players who aren't currently playing on another court
+  var P = CL_PAIRING_PARAMS;
   var eligible = tournament.players.filter(function (p) {
     return p.active !== false && p.present === true && !occupiedPlayerIds.has(p.id);
   });
   if (eligible.length < 4) return null;
-
-  // Compute stats per player
   var now = Date.now();
+  var key = function (a, b) { return a < b ? a + '|' + b : b + '|' + a; };
   var stats = {};
-  eligible.forEach(function (p) {
-    stats[p.id] = {
-      player: p,
-      played: 0,
-      lastPlayed: 0,
-      partners: {},
-      opponents: {}
-    };
-  });
-  // Global tracking (also count matches with players who are NOT eligible right now, but were partners/opponents)
-  var globalPartners = {}; // key "id1|id2" (sorted) -> count
-  var globalOpponents = {}; // key "id1|id2" (sorted) -> count
-  var pairKey = function pairKey(a, b) {
-    return a < b ? "".concat(a, "|").concat(b) : "".concat(b, "|").concat(a);
-  };
+  eligible.forEach(function (p) { stats[p.id] = { player: p, played: 0, lastPlayed: 0 }; });
+  var partners = {}, opps = {}, quads = {};
   (tournament.matches || []).forEach(function (m) {
-    if (!m.finishedAt) return;
-    [].concat(_toConsumableArray(m.teamA || []), _toConsumableArray(m.teamB || [])).forEach(function (pid) {
-      if (stats[pid]) {
-        stats[pid].played++;
-        stats[pid].lastPlayed = Math.max(stats[pid].lastPlayed, m.finishedAt);
-      }
+    if (!m.finishedAt || !m.teamA || !m.teamB) return;
+    m.teamA.concat(m.teamB).forEach(function (id) {
+      if (stats[id]) { stats[id].played++; stats[id].lastPlayed = Math.max(stats[id].lastPlayed, m.finishedAt); }
     });
-    // Track partners (same team)
-    [m.teamA, m.teamB].forEach(function (team) {
-      if (!team || team.length !== 2) return;
-      var _team = _slicedToArray(team, 2),
-        a = _team[0],
-        b = _team[1];
-      globalPartners[pairKey(a, b)] = (globalPartners[pairKey(a, b)] || 0) + 1;
-      if (stats[a]) stats[a].partners[b] = (stats[a].partners[b] || 0) + 1;
-      if (stats[b]) stats[b].partners[a] = (stats[b].partners[a] || 0) + 1;
-    });
-    // Track opponents (different teams)
-    if (m.teamA && m.teamB) {
-      m.teamA.forEach(function (a) {
-        m.teamB.forEach(function (b) {
-          globalOpponents[pairKey(a, b)] = (globalOpponents[pairKey(a, b)] || 0) + 1;
-          if (stats[a]) stats[a].opponents[b] = (stats[a].opponents[b] || 0) + 1;
-          if (stats[b]) stats[b].opponents[a] = (stats[b].opponents[a] || 0) + 1;
-        });
-      });
-    }
+    [m.teamA, m.teamB].forEach(function (t) { if (t.length === 2) { var k = key(t[0], t[1]); partners[k] = (partners[k] || 0) + 1; } });
+    m.teamA.forEach(function (a) { m.teamB.forEach(function (b) { var k = key(a, b); opps[k] = (opps[k] || 0) + 1; }); });
+    var q = m.teamA.concat(m.teamB).slice().sort().join(',');
+    quads[q] = (quads[q] || 0) + 1;
   });
-
-  // Determine the minimum play count among eligible players
-  var minPlayed = Math.min.apply(Math, _toConsumableArray(Object.values(stats).map(function (s) {
-    return s.played;
-  })));
-
-  // Compute partner diversity: how many DIFFERENT partners has each eligible player experienced?
-  // This is key for late joiners: they've played with few different people, so they need "new" partners.
-  // We consider ALL players (not just eligible) because a late joiner might have played with someone who's currently on court.
-  Object.values(stats).forEach(function (s) {
-    s.uniquePartners = Object.keys(s.partners).length;
-    s.uniqueOpponents = Object.keys(s.opponents).length;
+  var start = tournament.startedAt || now;
+  Object.keys(stats).forEach(function (id) {
+    var s = stats[id];
+    s.eff = s.played + (s.player.gameOffset || 0);
+    var since = s.lastPlayed || s.player.presentSince || start;
+    s.waitMin = Math.max(0, (now - since) / 60000);
   });
+  var all = Object.keys(stats).map(function (id) { return stats[id]; });
+  var minEff = Math.min.apply(null, all.map(function (s) { return s.eff; }));
 
-  // "Priority pool" = players with play count within 1 of the min (fair rotation)
-  // If pool < 4, expand to within 2
-  var priorityPool = Object.values(stats).filter(function (s) {
-    return s.played <= minPlayed + 1;
-  });
-  if (priorityPool.length < 4) {
-    priorityPool = Object.values(stats).filter(function (s) {
-      return s.played <= minPlayed + 2;
-    });
-  }
-  if (priorityPool.length < 4) {
-    priorityPool = Object.values(stats); // all eligible
-  }
+  // Candidate pool: fewest (presence-adjusted) games first, then longest wait
+  var ordered = all.slice().sort(function (a, b) { return (a.eff - b.eff) || (b.waitMin - a.waitMin); });
+  var pool = ordered.filter(function (s) { return s.eff <= minEff + 1; });
+  if (pool.length < 4) pool = ordered.filter(function (s) { return s.eff <= minEff + 2; });
+  if (pool.length < 4) pool = ordered;
+  if (pool.length > P.POOL_CAP) pool = pool.slice(0, P.POOL_CAP);
+  var ids = pool.map(function (s) { return s.player.id; });
 
-  // Generate all possible 4-combinations from priority pool
-  var priorityIds = priorityPool.map(function (s) {
-    return s.player.id;
-  });
-  var combinations = [];
-  for (var i = 0; i < priorityIds.length - 3; i++) {
-    for (var j = i + 1; j < priorityIds.length - 2; j++) {
-      for (var k = j + 1; k < priorityIds.length - 1; k++) {
-        for (var l = k + 1; l < priorityIds.length; l++) {
-          combinations.push([priorityIds[i], priorityIds[j], priorityIds[k], priorityIds[l]]);
-        }
-      }
-    }
-  }
-
-  // For each combination, evaluate all 3 possible team splits and pick the best split.
-  // Then score the whole combination.
   var strategy = tournament.levelStrategy || 'none';
-  var evaluateCombination = function evaluateCombination(four) {
-    var players = four.map(function (id) {
-      return stats[id].player;
-    });
-    // Play statistics of the four
-    var totalPlayed = four.reduce(function (s, id) {
-      return s + stats[id].played;
-    }, 0);
-    var totalWaitMs = four.reduce(function (s, id) {
-      var last = stats[id].lastPlayed;
-      return s + (last ? now - last : now - (tournament.startedAt || now) + 3600000); // "never played" = penalty of +1h wait
-    }, 0);
-
-    // Try all 3 splits
-    var splits;
-    if (strategy === 'balanced_teams' || strategy === 'similar_opponents') {
-      var t = balancedTeams(players);
-      splits = [{
-        a: t.teamA,
-        b: t.teamB
-      }];
-    } else {
-      splits = [{
-        a: [four[0], four[1]],
-        b: [four[2], four[3]]
-      }, {
-        a: [four[0], four[2]],
-        b: [four[1], four[3]]
-      }, {
-        a: [four[0], four[3]],
-        b: [four[1], four[2]]
-      }];
-    }
-
-    // Score each split by rotation quality
-    var scoredSplits = splits.map(function (split) {
-      // Partner repetition: how often have teammates been paired before?
-      var partnerCountA = globalPartners[pairKey(split.a[0], split.a[1])] || 0;
-      var partnerCountB = globalPartners[pairKey(split.b[0], split.b[1])] || 0;
-      var partnerCount = partnerCountA + partnerCountB;
-      // Opponent repetition: how often have opponents faced each other before?
-      var oppCount = (globalOpponents[pairKey(split.a[0], split.b[0])] || 0) + (globalOpponents[pairKey(split.a[0], split.b[1])] || 0) + (globalOpponents[pairKey(split.a[1], split.b[0])] || 0) + (globalOpponents[pairKey(split.a[1], split.b[1])] || 0);
-
-      // === DIVERSITY BONUS: reward NEW partnerships and new opponent encounters ===
-      // For each pair, check if this would be a NEW combination (partnerCount === 0)
-      // Late joiners benefit strongly: their partner list is empty, so most pairings are new
-      var newPartnerships = 0;
-      if (partnerCountA === 0) newPartnerships++;
-      if (partnerCountB === 0) newPartnerships++;
-      var newOpponentPairs = 0;
-      [[split.a[0], split.b[0]], [split.a[0], split.b[1]], [split.a[1], split.b[0]], [split.a[1], split.b[1]]].forEach(function (_ref3) {
-        var _ref4 = _slicedToArray(_ref3, 2),
-          x = _ref4[0],
-          y = _ref4[1];
-        if ((globalOpponents[pairKey(x, y)] || 0) === 0) newOpponentPairs++;
-      });
-      return _objectSpread(_objectSpread({}, split), {}, {
-        partnerCount: partnerCount,
-        oppCount: oppCount,
-        newPartnerships: newPartnerships,
-        newOpponentPairs: newOpponentPairs
-      });
-    });
-    // Best split: MAXIMIZE new pairings, MINIMIZE repetitions
-    scoredSplits.sort(function (x, y) {
-      // Heavy priority on avoiding repeated partners, then favor new partnerships, then avoid repeated opponents
-      var scoreX = x.partnerCount * 10 - x.newPartnerships * 5 + x.oppCount * 2 - x.newOpponentPairs * 1;
-      var scoreY = y.partnerCount * 10 - y.newPartnerships * 5 + y.oppCount * 2 - y.newOpponentPairs * 1;
-      return scoreX - scoreY;
-    });
-    var bestSplit = scoredSplits[0];
-
-    // === Combination-level diversity bonus ===
-    // If this combination includes a "late joiner" (few unique partners so far),
-    // reward pairing them with someone they haven't played with yet.
-    // "Late joiner" = uniquePartners is much lower than avg for this combo
-    var uniquePartnersInCombo = four.map(function (id) {
-      return stats[id].uniquePartners || 0;
-    });
-    var maxUniqueInCombo = Math.max.apply(Math, _toConsumableArray(uniquePartnersInCombo).concat([1]));
-    var minUniqueInCombo = Math.min.apply(Math, _toConsumableArray(uniquePartnersInCombo));
-    // A "diversity gap" indicates late joiner(s) among veterans
-    var diversityGap = maxUniqueInCombo - minUniqueInCombo;
-
-    // Combination-level score: LOWER = BETTER
-    var playedScore = totalPlayed * 100; // heavy penalty for players who already played a lot
-    var waitScore = -Math.min(totalWaitMs / 60000, 240); // reward long waits (cap at 4h)
-    var partnerRepScore = bestSplit.partnerCount * 50; // strong penalty for repeated partners
-    var opponentRepScore = bestSplit.oppCount * 15; // moderate penalty for repeated opponents
-    // NEW: reward using this combination if it introduces new pairings (esp. important with late joiners)
-    var diversityBonus = -(bestSplit.newPartnerships * 30 + bestSplit.newOpponentPairs * 8);
-    // NEW: extra bonus when combo has both "late" and "veteran" players AND we're making new pairings
-    var bridgingBonus = diversityGap >= 2 && bestSplit.newPartnerships > 0 ? -20 : 0;
-    var randomNoise = (Math.random() + rerollSeed * 0.7) * 30; // 0-30 point random jitter per reroll
-
-    var totalScore = playedScore + waitScore + partnerRepScore + opponentRepScore + diversityBonus + bridgingBonus + randomNoise;
-    return {
-      four: four,
-      split: bestSplit,
-      score: totalScore
-    };
-  };
-  var scored = combinations.map(evaluateCombination);
-  scored.sort(function (x, y) {
-    return x.score - y.score;
-  });
-
-  // Pick the winner (with slight top-K randomization if reroll)
-  var winner;
-  if (rerollSeed > 0 && scored.length > 3) {
-    // On reroll: pick randomly from top 5 candidates (weighted toward top)
-    var topK = scored.slice(0, Math.min(5, scored.length));
-    // Weighted random: index 0 has weight 5, index 1 has weight 3, index 2 has weight 2, rest weight 1
-    var weights = [5, 3, 2, 1, 1].slice(0, topK.length);
-    var totalWeight = weights.reduce(function (s, w) {
-      return s + w;
-    }, 0);
-    var r = Math.random() * totalWeight;
-    var idx = 0;
-    for (var _i3 = 0; _i3 < weights.length; _i3++) {
-      r -= weights[_i3];
-      if (r <= 0) {
-        idx = _i3;
-        break;
+  var lvl = function (id) { return getLevel(stats[id].player); };
+  var scored = [];
+  for (var i = 0; i < ids.length - 3; i++) for (var j = i + 1; j < ids.length - 2; j++)
+    for (var k = j + 1; k < ids.length - 1; k++) for (var l = k + 1; l < ids.length; l++) {
+      var four = [ids[i], ids[j], ids[k], ids[l]];
+      var splits = [
+        { a: [four[0], four[1]], b: [four[2], four[3]] },
+        { a: [four[0], four[2]], b: [four[1], four[3]] },
+        { a: [four[0], four[3]], b: [four[1], four[2]] }
+      ];
+      var best = null;
+      for (var si = 0; si < 3; si++) {
+        var sp = splits[si];
+        var pA = partners[key(sp.a[0], sp.a[1])] || 0, pB = partners[key(sp.b[0], sp.b[1])] || 0;
+        var pc = pA + pB, newP = (pA === 0 ? 1 : 0) + (pB === 0 ? 1 : 0);
+        var oc = 0, newO = 0;
+        for (var x = 0; x < 2; x++) for (var y = 0; y < 2; y++) {
+          var c = opps[key(sp.a[x], sp.b[y])] || 0; oc += c; if (!c) newO++;
+        }
+        var levelPen = (strategy === 'balanced_teams' || strategy === 'similar_opponents')
+          ? 25 * Math.abs(lvl(sp.a[0]) + lvl(sp.a[1]) - lvl(sp.b[0]) - lvl(sp.b[1])) : 0;
+        var s = pc * 50 - newP * 30 + oc * 15 - newO * 8 + levelPen;
+        if (!best || s < best.s) best = { a: sp.a, b: sp.b, s: s, pc: pc, oc: oc };
       }
+      var fair = 0, wait = 0;
+      for (var f = 0; f < 4; f++) {
+        fair += (stats[four[f]].eff - minEff) * 100;
+        wait += Math.min(stats[four[f]].waitMin, P.WAIT_CAP) * P.WAIT_W;
+      }
+      var levels = four.map(lvl);
+      var spreadPen = strategy === 'similar_opponents' ? 20 * (Math.max.apply(null, levels) - Math.min.apply(null, levels)) : 0;
+      var quadCount = quads[four.slice().sort().join(',')] || 0;
+      var score = fair - wait + best.s + spreadPen + quadCount * P.QUAD_W + Math.random() * 30;
+      scored.push({ four: four, split: best, score: score, fair: fair, quadCount: quadCount });
     }
-    winner = topK[idx];
-  } else {
-    winner = scored[0];
+  scored.sort(function (a, b) { return a.score - b.score; });
+  var winner = scored[0];
+  if (rerollSeed > 0 && scored.length > 1) {
+    // "Neuer Vorschlag": pick among equally fair candidates that are not much worse
+    var top = scored.filter(function (c) { return c.fair <= scored[0].fair && c.score <= scored[0].score + 80; }).slice(0, 5);
+    winner = top[Math.floor(Math.random() * top.length)];
   }
-  var teamA = winner.split.a;
-  var teamB = winner.split.b;
-
-  // Attach per-player context for the suggestion modal
   var context = {};
   winner.four.forEach(function (id) {
     var s = stats[id];
-    var waitMs = s.lastPlayed ? now - s.lastPlayed : null;
-    context[id] = {
-      played: s.played,
-      waitMs: waitMs
-    };
+    context[id] = { played: s.played, waitMs: s.lastPlayed ? now - s.lastPlayed : null };
   });
-
-  // Rotation quality info: how many times these exact partner/opponent combos existed before
-  var rotationInfo = {
-    partnerRepeats: winner.split.partnerCount,
-    // combined repeats for both teams
-    opponentRepeats: winner.split.oppCount,
-    // combined repeats across the 4 opponent pairs
-    poolSize: eligible.length,
-    // how many eligible players in total
-    forced: eligible.length <= 4 // only 4 available → no real choice
-  };
   return {
-    teamA: teamA,
-    teamB: teamB,
-    candidates: winner.four,
-    context: context,
-    rotationInfo: rotationInfo
+    teamA: winner.split.a, teamB: winner.split.b, candidates: winner.four, context: context,
+    rotationInfo: {
+      partnerRepeats: winner.split.pc,
+      opponentRepeats: winner.split.oc,
+      quadRepeats: winner.quadCount,
+      poolSize: eligible.length,
+      forced: eligible.length <= 4
+    }
   };
+};
+
+// Applies a presence toggle; when someone becomes present (CL), store offset + timestamp.
+var applyPresenceToggle = function applyPresenceToggle(prev, playerId) {
+  return prev.players.map(function (p) {
+    if (p.id !== playerId) return p;
+    var next = Object.assign({}, p, { present: !p.present });
+    if (!p.present && prev.mode === 'champions_league') {
+      next.gameOffset = computeGameOffset(prev, playerId);
+      next.presentSince = Date.now();
+    }
+    return next;
+  });
 };
 
 // Preview: what would the suggestion look like if some currently-playing players were also available?
@@ -3933,11 +3809,7 @@ function ChampionsLeaguePhase(_ref10) {
   var togglePresence = function togglePresence(playerId) {
     setTournament(function (prev) {
       return _objectSpread(_objectSpread({}, prev), {}, {
-        players: prev.players.map(function (p) {
-          return p.id === playerId ? _objectSpread(_objectSpread({}, p), {}, {
-            present: !p.present
-          }) : p;
-        })
+        players: applyPresenceToggle(prev, playerId)
       });
     });
   };
@@ -4334,7 +4206,9 @@ function ChampionsLeaguePhase(_ref10) {
   }, tournament.courts.filter(function (c) {
     return c.status === 'free';
   }).length >= 2 && /*#__PURE__*/React.createElement("button", {
-    onClick: fillAllCourts,
+    onClick: function onClick() {
+      return fillAllCourts(0);
+    },
     className: "btn-secondary w-full py-2.5 rounded-lg flex items-center justify-center gap-2 text-sm"
   }, /*#__PURE__*/React.createElement(Zap, {
     size: 14
@@ -4734,7 +4608,8 @@ function MatchSuggestionModal(_ref12) {
       played: 0,
       waitMs: 0
     };
-    if (cA.played !== cB.played) return cA.played - cB.played;
+    var eA = cA.played + (a.gameOffset || 0), eB = cB.played + (b.gameOffset || 0);
+    if (eA !== eB) return eA - eB;
     return (cB.waitMs || 0) - (cA.waitMs || 0);
   });
   var teamAObjs = pendingMatch.teamA.map(getPlayer).filter(Boolean);
@@ -4761,6 +4636,15 @@ function MatchSuggestionModal(_ref12) {
     return m.finishedAt;
   });
   var hasWarning = rot.partnerRepeats > 0 || rot.opponentRepeats > 1 || rot.forced && hasHistory;
+  var runningOthers = tournament.courts.filter(function (c) {
+    return c.status === 'running' && c.id !== pendingMatch.courtId && c.match;
+  }).sort(function (a, b) {
+    return (a.match.startedAt || 0) - (b.match.startedAt || 0);
+  });
+  var waitRecommended = hasHistory && runningOthers.length > 0 && (rot.poolSize || 0) < 8 && (rot.forced || rot.partnerRepeats > 0 || rot.quadRepeats > 0);
+  var waitCourtNo = waitRecommended ? tournament.courts.findIndex(function (c) {
+    return c.id === runningOthers[0].id;
+  }) + 1 : 0;
 
   // Preview: what would happen if we wait for another running court to end?
   var _useState103 = useState(false),
@@ -4832,7 +4716,38 @@ function MatchSuggestionModal(_ref12) {
     size: 16
   }))), /*#__PURE__*/React.createElement("div", {
     className: "p-5 space-y-4"
-  }, hasWarning && /*#__PURE__*/React.createElement("div", {
+  }, waitRecommended && /*#__PURE__*/React.createElement("div", {
+    className: "card p-3",
+    "data-testid": "wait-recommendation",
+    style: {
+      background: 'rgba(212, 255, 58, 0.08)',
+      border: '1px solid var(--accent)'
+    }
+  }, /*#__PURE__*/React.createElement("p", {
+    className: "text-sm font-semibold flex items-center gap-2",
+    style: {
+      color: 'var(--accent)'
+    }
+  }, /*#__PURE__*/React.createElement(Clock, {
+    size: 14
+  }), " Warten empfohlen"), /*#__PURE__*/React.createElement("p", {
+    className: "text-xs mt-1",
+    style: {
+      color: 'var(--text)'
+    }
+  }, rot.forced ? "Nur diese 4 Spieler sind frei \u2013 sie w\xFCrden direkt wieder zusammen spielen. " : "Gerade gibt es kaum Auswahl \u2013 der Vorschlag wiederholt Paarungen. ", "Besser warten, bis Court ", waitCourtNo, " fertig ist, dann \u201EAlle freien Courts f\xFCllen\u201C tippen \u2013 so werden alle neu gemischt."), /*#__PURE__*/React.createElement("div", {
+    className: "flex gap-2 mt-3"
+  }, /*#__PURE__*/React.createElement("button", {
+    onClick: onConfirm,
+    className: "btn-secondary flex-1 py-3 rounded-lg flex items-center justify-center gap-2 text-sm"
+  }, /*#__PURE__*/React.createElement(Play, {
+    size: 14
+  }), " Trotzdem starten"), /*#__PURE__*/React.createElement("button", {
+    onClick: onCancel,
+    className: "btn-primary flex-1 py-3 rounded-lg flex items-center justify-center gap-2 text-sm"
+  }, /*#__PURE__*/React.createElement(Clock, {
+    size: 14
+  }), " Warten"))), !waitRecommended && hasWarning && /*#__PURE__*/React.createElement("div", {
     className: "card p-3 slide-in",
     style: {
       background: 'rgba(255, 184, 77, 0.1)',
@@ -5029,7 +4944,7 @@ function MatchSuggestionModal(_ref12) {
       background: 'var(--bg-elevated)',
       color: 'var(--text-dim)'
     }
-  }, "\uD83D\uDCA1 Sortiert nach: wenigsten Spielen zuerst, dann l\xE4ngste Wartezeit."), /*#__PURE__*/React.createElement("div", {
+  }, "\uD83D\uDCA1 Sortiert nach: wenigsten Spielen zuerst, dann l\xE4ngste Wartezeit."), !waitRecommended && /*#__PURE__*/React.createElement("div", {
     className: "flex gap-2"
   }, /*#__PURE__*/React.createElement("button", {
     onClick: onReroll,
@@ -6913,11 +6828,7 @@ function PlayerManagementModal(_ref24) {
   var togglePresence = function togglePresence(playerId) {
     return setTournament(function (prev) {
       return _objectSpread(_objectSpread({}, prev), {}, {
-        players: prev.players.map(function (p) {
-          return p.id === playerId ? _objectSpread(_objectSpread({}, p), {}, {
-            present: !p.present
-          }) : p;
-        })
+        players: applyPresenceToggle(prev, playerId)
       });
     });
   };
@@ -6938,8 +6849,9 @@ function PlayerManagementModal(_ref24) {
     };
     if (isChampionsLeague) newPlayer.present = true;
     setTournament(function (prev) {
+      var np = isChampionsLeague && (prev.matches || []).length ? Object.assign({}, newPlayer, { gameOffset: computeGameOffset(prev, newId), presentSince: Date.now() }) : newPlayer;
       return _objectSpread(_objectSpread({}, prev), {}, {
-        players: [].concat(_toConsumableArray(prev.players), [newPlayer]),
+        players: [].concat(_toConsumableArray(prev.players), [np]),
         restHistory: _objectSpread(_objectSpread({}, prev.restHistory || {}), {}, _defineProperty({}, newId, 0)),
         playStreak: _objectSpread(_objectSpread({}, prev.playStreak || {}), {}, _defineProperty({}, newId, 0))
       });
@@ -7009,7 +6921,9 @@ function PlayerManagementModal(_ref24) {
     return setTournament(function (prev) {
       return _objectSpread(_objectSpread({}, prev), {}, {
         players: prev.players.map(function (p) {
-          return p.id === playerId ? _objectSpread(_objectSpread({}, p), {}, {
+          return p.id === playerId ? _objectSpread(_objectSpread({}, p), {}, prev.mode === 'champions_league' && p.present ? {
+            active: true, gameOffset: computeGameOffset(prev, playerId), presentSince: Date.now()
+          } : {
             active: true
           }) : p;
         })
